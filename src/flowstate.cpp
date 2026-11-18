@@ -7834,16 +7834,18 @@ static ActionTable* MakeActionTable() {
                 contextRegistered = am->RegisterActionContext(kContextId, kActionCategory) != FALSE;
         }
     }
-    static ActionTable table(kTableId, kContextId, TSTR(kActionCategory));
-    static bool init = false;
-    if (!init) {
-        table.AppendOperation(&g_action);
-        table.AppendOperation(&g_reloadSettingsAction);
-        for (LauncherAction& a : g_launcherActions) table.AppendOperation(&a);
-        for (OrbitAction& a : g_orbitActions) table.AppendOperation(&a);
-        init = true;
+    // Max takes ownership of the table ClassDesc::GetActionTable returns and
+    // deletes it at shutdown, so it has to come from the heap. The items stay
+    // static: their DeleteThis does nothing.
+    static ActionTable* table = nullptr;
+    if (!table) {
+        table = new ActionTable(kTableId, kContextId, TSTR(kActionCategory));
+        table->AppendOperation(&g_action);
+        table->AppendOperation(&g_reloadSettingsAction);
+        for (LauncherAction& a : g_launcherActions) table->AppendOperation(&a);
+        for (OrbitAction& a : g_orbitActions) table->AppendOperation(&a);
     }
-    return &table;
+    return table;
 }
 
 // ── GUP ─────────────────────────────────────────────────────────
