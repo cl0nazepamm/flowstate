@@ -33,6 +33,8 @@
 #include "modstack.h"
 #include "normalize_edges/normalize_poly.h"
 #include "modifiers/loop_subdivision/loop_subdivision.h"
+#include "flowstate/abi.h"
+#include "core_host.h"
 #include <cmath>
 #include <cerrno>
 #include <climits>
@@ -766,6 +768,12 @@ struct EditField {
     ParamType2   type = (ParamType2)0;
     int          logY = 0;   // logical Y before scroll
     bool         retune = false;  // parameter of the operation group
+    // What the panel core says about the row (flowstate/abi.h). A row the shell lists itself
+    // stays a plain number field.
+    int          kind = kFsRowNumber;
+    unsigned     rowFlags = 0;
+    std::vector<std::wstring> choiceLabels;  // kFsRowChoice: the names, and the value each stands for
+    std::vector<int>          choiceValues;
 };
 
 // Old saved keys continue to address the first occurrence. Repeated modifiers
@@ -804,6 +812,11 @@ struct GroupHeader {
     int actionCount = 0;
     Modifier* mod = nullptr;
     bool retune = false;  // the operation group
+    // A rollout of a stack entry: it follows the entry's own group, shows only while that group
+    // is open, and can start closed.
+    bool sub = false;
+    int  parent = -1;               // index of the entry's group
+    bool defaultCollapsed = false;
 };
 
 static const std::wstring& GroupCollapseKey(const GroupHeader& group) {
@@ -2318,6 +2331,50 @@ static bool                     g_freshOpen = false; // true during OpenPanel, p
 static std::set<std::wstring> g_collapsed;
 static std::set<std::wstring> g_hidden;
 
+// A group that starts closed is open only once the user opened it; that choice is kept in
+// g_collapsed as "+<key>", so it is saved with the collapsed keys.
+static bool IsGroupCollapsed(const GroupHeader& gh) {
+    const std::wstring& key = GroupCollapseKey(gh);
+    if (g_collapsed.count(key)) return true;
+    return gh.defaultCollapsed && !g_collapsed.count(L"+" + key);
+}
+
+static void ToggleGroupCollapsed(const GroupHeader& gh) {
+    const std::wstring key = GroupCollapseKey(gh);
+    if (IsGroupCollapsed(gh)) {
+        g_collapsed.erase(key);
+        if (gh.defaultCollapsed) g_collapsed.insert(L"+" + key);
+    } else {
+        g_collapsed.insert(key);
+        g_collapsed.erase(L"+" + key);
+    }
+}
+
+// A rollout is not laid out while the stack entry it belongs to is collapsed.
+static bool IsGroupHidden(const GroupHeader& gh) {
+    return gh.sub && gh.parent >= 0 && gh.parent < (int)g_groups.size() &&
+           IsGroupCollapsed(g_groups[gh.parent]);
+}
+
+// How far a rollout's heading and rows sit in from the stack entry's.
+static int GroupIndent(const GroupHeader& gh) { return gh.sub ? UiPx(10) : 0; }
+
+// Walks the groups that are laid out, top to bottom from `y`: a gap before every stack entry
+// but the first, the heading line, then the rows of an open group. `visit(index, headingY)`
+// returns false to stop. Returns the Y below the last group visited.
+template <class Visit>
+static int WalkGroups(int y, Visit&& visit) {
+    for (size_t gi = 0; gi < g_groups.size(); ++gi) {
+        const GroupHeader& gh = g_groups[gi];
+        if (IsGroupHidden(gh)) continue;
+        if (gi > 0 && !gh.sub) y += kGroupGap;
+        if (!visit((int)gi, y)) return y;
+        y += kLineH;
+        if (!IsGroupCollapsed(gh)) y += gh.count * kLineH;
+    }
+    return y;
+}
+
 static std::wstring GetCfgPath() {
     Interface* ip = GetCOREInterface();
     if (!ip) return L"";
@@ -3241,6 +3298,19 @@ static LRESULT CALLBACK KbHookProc(int nCode, WPARAM wp, LPARAM lp) {
 static bool IsFloat(ParamType2 t) { return t==TYPE_FLOAT||t==TYPE_ANGLE||t==TYPE_PCNT_FRAC||t==TYPE_WORLD||t==TYPE_COLOR_CHANNEL; }
 static bool IsInt(ParamType2 t)   { return t==TYPE_INT||t==TYPE_TIMEVALUE||t==TYPE_RADIOBTN_INDEX||t==TYPE_INDEX; }
 
+// Angles are stored in radians and percentages as fractions; the panel shows and takes them
+// as 3ds Max's own spinners do, in degrees and percent. Shown value = stored value * scale.
+// Operation rows convert for themselves.
+static float DisplayScale(const EditField& ef) {
+    if (!ef.pb || ef.retune || !IsFloat(ef.type)) return 1.0f;
+    const ParamDef& d = ef.pb->GetParamDef(ef.id);
+    const int dim = d.dim ? (int)d.dim->DimensionType() : -1;
+    if (dim == DIM_ANGLE || (dim < 0 && d.type == TYPE_ANGLE)) return RadToDeg(1.0f);
+    if (dim == DIM_PERCENT || (dim < 0 && d.type == TYPE_PCNT_FRAC)) return 100.0f;
+    if (dim == DIM_COLOR255 || (dim < 0 && d.type == TYPE_COLOR_CHANNEL)) return 255.0f;
+    return 1.0f;
+}
+
 static int ClampDragDelta(int delta) {
     const int kMaxParamDragDelta = 120;
     if (delta >  kMaxParamDragDelta) return  kMaxParamDragDelta;
@@ -3735,6 +3805,91 @@ static void CollectAllParams(ReferenceTarget* obj, const std::wstring& groupTitl
         }
     }
     AddSplineShapeExtraParams(obj, groupTitle, tot);
+}
+
+// ── Stack entries described by the panel core ───────────────────
+// The core (flowstate/abi.h) describes an entry as rollouts and rows. Rows it sends before any
+// rollout sit directly in the entry's group; each rollout becomes a group of its own under it.
+struct PanelSinkState {
+    std::wstring entryTitle;        // class name: the first half of every row key
+    std::wstring entryCollapseKey;
+    int entryGroup = -1;            // index of the entry's group in g_groups
+    int rows = 0;
+};
+
+static const int kMaxDescribedRows = 400;
+
+static void PanelSinkSection(void* ctx, const FsSection* section) {
+    PanelSinkState& state = *static_cast<PanelSinkState*>(ctx);
+    if (!section) return;
+    GroupHeader gh;
+    gh.title = section->title ? section->title : L"";
+    gh.collapseKey = state.entryCollapseKey + L"/" + (section->key ? section->key : L"");
+    gh.startIdx = (int)g_edits.size();
+    gh.sub = true;
+    gh.parent = state.entryGroup;
+    gh.defaultCollapsed = (section->flags & kFsSectionCollapsed) != 0;
+    g_groups.push_back(gh);
+}
+
+static void PanelSinkRow(void* ctx, const FsRow* row) {
+    PanelSinkState& state = *static_cast<PanelSinkState*>(ctx);
+    if (!row || !row->block || state.rows >= kMaxDescribedRows) return;
+    const std::wstring name = row->name ? row->name : L"?";
+    const std::wstring key = state.entryTitle + L":" + name;
+    if (!g_visEditMode && g_hidden.count(key)) return;
+
+    EditField ef;
+    ef.label = (row->label && row->label[0]) ? row->label : name;
+    ef.key   = key;
+    ef.keyOrdinal = GetNextKeyOrdinal(key);
+    ef.pb    = static_cast<IParamBlock2*>(row->block);
+    ef.id    = (ParamID)row->param;
+    ef.type  = (ParamType2)row->type;
+    ef.kind  = row->kind;
+    ef.rowFlags = row->flags;
+    for (int i = 0; i < row->choiceCount && row->choices; ++i) {
+        ef.choiceLabels.push_back(row->choices[i].label ? row->choices[i].label : L"");
+        ef.choiceValues.push_back(row->choices[i].value);
+    }
+    g_edits.push_back(ef);
+    state.rows++;
+}
+
+// Sets the row count of every group from `firstGroup` on, and drops rollouts left without rows.
+static void CloseEntryGroups(size_t firstGroup) {
+    for (size_t gi = firstGroup; gi < g_groups.size(); ++gi) {
+        const int end = gi + 1 < g_groups.size() ? g_groups[gi + 1].startIdx : (int)g_edits.size();
+        g_groups[gi].count = end - g_groups[gi].startIdx;
+    }
+    for (size_t gi = g_groups.size(); gi-- > firstGroup + 1;)
+        if (g_groups[gi].count == 0) g_groups.erase(g_groups.begin() + gi);
+}
+
+// Asks the core for `obj`'s rows and adds them under `entry`. False when no core is bound or
+// it has no description: the caller lists the entry itself.
+static bool DescribeEntry(ReferenceTarget* obj, const GroupHeader& entry) {
+    const FsCoreApi* core = fsshell::Core();
+    if (!core || !obj) return false;
+    const size_t firstGroup = g_groups.size();
+    const size_t firstEdit = g_edits.size();
+    g_groups.push_back(entry);
+    PanelSinkState state;
+    state.entryTitle = entry.title;
+    state.entryCollapseKey = GroupCollapseKey(entry);
+    state.entryGroup = (int)firstGroup;
+    const FsPanelSink sink = { &state, &PanelSinkSection, &PanelSinkRow };
+    int described = 0;
+    {
+        fsshell::CoreCall call;
+        described = core->describe(obj, sink);
+    }
+    if (described <= 0) {
+        g_groups.resize(firstGroup);
+        g_edits.resize(firstEdit);
+        return false;
+    }
+    return true;
 }
 
 // ── Find EPoly on BASE OBJECT only (not modifiers) ──────────────
@@ -4879,10 +5034,18 @@ static void GatherParams() {
                 ? gh.title + L"@" + std::to_wstring(occurrence) : gh.title;
             gh.startIdx = (int)g_edits.size();
             gh.mod      = mod;
-            int tot = 0;
-            CollectAllParams(mod, gh.title, tot);
-            gh.count = (int)g_edits.size() - gh.startIdx;
-            if (gh.count > 0) g_groups.push_back(gh);
+            const size_t firstGroup = g_groups.size();
+            if (DescribeEntry(mod, gh)) {
+                CloseEntryGroups(firstGroup);
+                // Every row hidden by the user: no entry, as when the shell lists it.
+                if (g_groups.size() == firstGroup + 1 && g_groups[firstGroup].count == 0)
+                    g_groups.pop_back();
+            } else {
+                int tot = 0;
+                CollectAllParams(mod, gh.title, tot);
+                gh.count = (int)g_edits.size() - gh.startIdx;
+                if (gh.count > 0) g_groups.push_back(gh);
+            }
         }
         walkObj = d->GetObjRef();
     }
@@ -4895,7 +5058,9 @@ static void GatherParams() {
         gh.title    = (p && p[0]) ? p : L"Object";
         gh.startIdx = (int)g_edits.size();
         int tot = 0;
-        CollectAllParams(walkObj, gh.title, tot);
+        const size_t firstGroup = g_groups.size();
+        const bool described = DescribeEntry(walkObj, gh);
+        if (!described) CollectAllParams(walkObj, gh.title, tot);
         // Also collect EPoly-specific param block if present
         EPoly* ep = (EPoly*)walkObj->GetInterface(EPOLY_INTERFACE);
         if (ep) {
@@ -4908,8 +5073,14 @@ static void GatherParams() {
                 if (!found) CollectParams(epPB, gh.title, tot);
             }
         }
-        gh.count = (int)g_edits.size() - gh.startIdx;
-        if (gh.count > 0) g_groups.push_back(gh);
+        if (described) {
+            CloseEntryGroups(firstGroup);
+            if (g_groups.size() == firstGroup + 1 && g_groups[firstGroup].count == 0)
+                g_groups.pop_back();
+        } else {
+            gh.count = (int)g_edits.size() - gh.startIdx;
+            if (gh.count > 0) g_groups.push_back(gh);
+        }
     }
 
     // PB1 enumeration already returns initial values. A few scripted extras
@@ -5051,9 +5222,24 @@ static void FormatValue(const EditField& ef, TimeValue t, TCHAR* buf, int len) {
             it != g_pb1ValueCache.end() ? it->second.c_str() : _T("--"));
         return;
     }
-    if (IsFloat(ef.type))      swprintf(buf, len, _T("%.4g"), ef.pb->GetFloat(ef.id, t));
-    else if (ef.type==TYPE_BOOL) swprintf(buf, len, _T("%s"), ef.pb->GetInt(ef.id, t)?_T("On"):_T("Off"));
+    if (ef.kind == kFsRowChoice) {
+        // A radio group shows the name of the button that is on.
+        const int current = ef.pb->GetInt(ef.id, t);
+        for (size_t i = 0; i < ef.choiceValues.size() && i < ef.choiceLabels.size(); ++i) {
+            if (ef.choiceValues[i] != current) continue;
+            swprintf(buf, len, _T("%s"), ef.choiceLabels[i].c_str());
+            return;
+        }
+    }
+    if (IsFloat(ef.type))      swprintf(buf, len, _T("%.4g"), ef.pb->GetFloat(ef.id, t) * DisplayScale(ef));
+    else if (ef.type==TYPE_BOOL || ef.kind == kFsRowToggle)
+                               swprintf(buf, len, _T("%s"), ef.pb->GetInt(ef.id, t)?_T("On"):_T("Off"));
     else                       swprintf(buf, len, _T("%d"), ef.pb->GetInt(ef.id, t));
+}
+
+// A value typed into a row is in the row's display unit: bring it back to the stored one.
+static void ToStoredUnit(const EditField& ef, ParsedParamValue& value) {
+    if (IsFloat(ef.type)) value.real /= DisplayScale(ef);
 }
 
 
@@ -5169,6 +5355,7 @@ static LRESULT CALLBACK FavEditProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 TimeValue t = ip ? ip->GetTime() : 0;
                 const bool ownHold = !theHold.Holding();
                 if (ownHold) theHold.Begin();
+                ToStoredUnit(*ef, value);
                 bool changed = SetSelectedPB2Value(*ef, t, value);
                 if (ownHold) {
                     if (changed) theHold.Accept(_T("Set Pinned Parameter"));
@@ -5502,15 +5689,13 @@ static int HitGroupAction(const GroupHeader& gh, int headerY, int rightEdge, POI
 }
 
 static int GroupHeaderY(int groupIdx) {
-    int y = g_contentStartY - g_scrollY;
-    for (int gi = 0; gi < (int)g_groups.size(); ++gi) {
-        if (gi == groupIdx) return y;
-        y += kLineH;
-        bool collapsed = g_collapsed.count(GroupCollapseKey(g_groups[gi])) > 0;
-        if (!collapsed) y += g_groups[gi].count * kLineH;
-        if (gi + 1 < (int)g_groups.size()) y += kGroupGap;
-    }
-    return -99999;
+    int found = -99999;
+    WalkGroups(g_contentStartY - g_scrollY, [&](int gi, int y) {
+        if (gi != groupIdx) return true;
+        found = y;
+        return false;
+    });
+    return found;
 }
 
 static bool RunSplineHeaderAction(const ActionBtn& action) {
@@ -5612,6 +5797,12 @@ static void PaintPanel(HWND hwnd) {
     y += UiPx(4);
 
 
+    // Rows are drawn by the panel core when one is bound (flowstate/abi.h).
+    const FsCoreApi* core = fsshell::Core();
+    const FsTheme theme = { (uint32_t)kBg, (uint32_t)kLabelClr, (uint32_t)kValueClr, (uint32_t)kAccent,
+                            (uint32_t)kBorder, (uint32_t)kEditBg, (uint32_t)kEditFocus,
+                            g_font, g_fontBold, UiPx(100) };
+
     // Clip to content area
     HRGN clipRgn = CreateRectRgn(0, g_contentStartY, rc.right, rc.bottom - 1);
     SelectClipRgn(mem, clipRgn);
@@ -5644,17 +5835,21 @@ static void PaintPanel(HWND hwnd) {
     HWND focused = GetFocus();
     for (size_t gi = 0; gi < g_groups.size(); gi++) {
         const auto& gh = g_groups[gi];
-        bool collapsed = g_collapsed.count(GroupCollapseKey(gh)) > 0;
+        if (IsGroupHidden(gh)) continue;
+        if (gi > 0 && !gh.sub) y += kGroupGap;
+        bool collapsed = IsGroupCollapsed(gh);
+        const int indent = GroupIndent(gh);
 
-        SelectObject(mem, g_fontBold);
+        SelectObject(mem, gh.sub ? g_font : g_fontBold);
         bool modEnabled = gh.mod ? gh.mod->IsEnabled() : true;
         bool modActive = false;
         if (gh.mod) modActive = gh.mod->TestAFlag(A_MOD_BEING_EDITED);
 
-        // Title — dim if disabled, accent if active
+        // Title — dim if disabled, accent if active; a rollout's is quieter than its entry's
         COLORREF titleClr = gh.retune ? kAccent
                           : !modEnabled ? RGB(100, 100, 100)
                           : modActive ? kAccent
+                          : gh.sub ? kLabelClr
                           : kGroupClr;
         SetTextColor(mem, titleClr);
         std::wstring hdr = gh.retune ? gh.title
@@ -5663,7 +5858,7 @@ static void PaintPanel(HWND hwnd) {
         int titleRight = rEdge;
         if (gh.mod) titleRight -= UiPx(16) * 4 + UiPx(1) * 3 + UiPx(4);
         else if (gh.actionCount > 0) titleRight = GroupActionRect(gh, 0, y, rEdge).left - UiPx(4);
-        RECT titleRect = { x, y, titleRight, y + kLineH };
+        RECT titleRect = { x + indent, y, titleRight, y + kLineH };
         DrawText(mem, hdr.c_str(), -1, &titleRect, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
         DrawGroupActions(mem, gh, y, rEdge);
 
@@ -5705,6 +5900,32 @@ static void PaintPanel(HWND hwnd) {
                 bool isEditing = (fi == g_editParam && g_editHwnd);
                 bool isHidden = !ef.retune && g_visEditMode && g_hidden.count(ef.key) > 0;
 
+                if (core) {
+                    TCHAR text[64] = _T("");
+                    if (!isEditing && !isHidden) FormatValue(ef, tv, text, 64);
+                    FsRowPaint row = {};
+                    row.dc = mem;
+                    row.left = x + indent;  row.top = y;
+                    row.right = rEdge;      row.bottom = y + kLineH;
+                    row.fieldLeft = editX;  row.fieldTop = y + UiPx(1);
+                    row.fieldRight = rEdge; row.fieldBottom = y + kEditH + UiPx(1);
+                    row.kind = ef.kind;
+                    row.flags = ef.rowFlags;
+                    row.state = (isHover ? kFsPaintHover : 0) | (isEditing ? kFsPaintEditing : 0) |
+                                (isFav ? kFsPaintFavorite : 0) | (isHidden ? kFsPaintHidden : 0) |
+                                ((g_visEditMode && !ef.retune) ? kFsPaintVisibilityMode : 0);
+                    row.label = ef.label.c_str();
+                    row.value = text;
+                    row.on = (ef.kind == kFsRowToggle && ef.pb) ? (ef.pb->GetInt(ef.id, tv) != 0) : 0;
+                    row.theme = &theme;
+                    int drawn = 0;
+                    {
+                        fsshell::CoreCall call;
+                        drawn = core->paintRow(&row);
+                    }
+                    if (drawn) { y += kLineH; continue; }
+                }
+
                 // In vis edit mode: dim hidden params, show eye indicator
                 COLORREF lblClr = isHidden ? RGB(80, 80, 80) : kLabelClr;
                 COLORREF valClr = isHidden ? RGB(60, 60, 60) : kValueClr;
@@ -5740,7 +5961,6 @@ static void PaintPanel(HWND hwnd) {
                 y += kLineH;
             }
         }
-        if (gi + 1 < g_groups.size()) y += kGroupGap;
     }
 
 paint_done:
@@ -5826,6 +6046,7 @@ static void KillActiveEdit(bool apply) {
             TimeValue t = ip ? ip->GetTime() : 0;
             const bool ownHold = !theHold.Holding();
             if (ownHold) theHold.Begin();
+            ToStoredUnit(ef, value);
             const bool changed = SetSelectedPB2Value(ef, t, value);
             if (ownHold) {
                 if (changed) theHold.Accept(_T("Set Parameter"));
@@ -5984,34 +6205,40 @@ static void BuildLayout(bool preserveEdit) {
     }
     SelectObject(hdc, g_fontBold);
     int maxTitle = 0;
+    int maxIndent = 0;
     for (auto& gh : g_groups) {
         std::wstring hdr = L"\u25BE " + gh.title;
         SIZE sz; GetTextExtentPoint32(hdc, hdr.c_str(), (int)hdr.length(), &sz);
         const int buttons = gh.mod ? UiPx(16) * 4 + UiPx(1) * 3 :
             gh.actionCount * UiPx(36);
-        maxTitle = std::max(maxTitle, (int)sz.cx + buttons + UiPx(8));
+        maxTitle = std::max(maxTitle, (int)sz.cx + buttons + UiPx(8) + GroupIndent(gh));
+        maxIndent = std::max(maxIndent, GroupIndent(gh));
     }
     SelectObject(hdc, oldFont);
     ReleaseDC(g_panel, hdc);
 
-    const int contentW = std::max(maxLbl + UiPx(36) + kEditW, maxTitle);
+    const int contentW = std::max(maxLbl + UiPx(36) + kEditW + maxIndent, maxTitle);
     int panelW = std::clamp(contentW + kPad * 2 + UiPx(8), kMinW, UiPx(500));
     if (g_modSearch) panelW = std::max(panelW, UiPx(360));
     panelW = std::min(panelW, screenW);
     LayoutPanelHeader(panelW);
     g_contentStartY = kPad + kEditH + UiPx(10);
 
+    // The same walk as WalkGroups, placing every field on the way.
     int contentY = g_contentStartY;
     for (size_t gi = 0; gi < g_groups.size(); gi++) {
-        contentY += kLineH;
         auto& gh = g_groups[gi];
-        bool collapsed = g_collapsed.count(GroupCollapseKey(gh)) > 0;
+        const bool hidden = IsGroupHidden(gh);
+        const bool collapsed = hidden || IsGroupCollapsed(gh);
+        if (!hidden) {
+            if (gi > 0 && !gh.sub) contentY += kGroupGap;
+            contentY += kLineH;
+        }
         for (int fi = gh.startIdx; fi < gh.startIdx + gh.count; fi++) {
             // Collapsed fields must never hit-test.
             g_edits[fi].logY = collapsed ? -99999 : contentY;
             if (!collapsed) contentY += kLineH;
         }
-        if (gi + 1 < g_groups.size()) contentY += kGroupGap;
     }
     g_contentH = contentY - g_contentStartY;
 
@@ -6077,15 +6304,13 @@ static int HitBtnRow(const BtnDef* btns, int count, int rowY, int panelW, POINT 
 
 // ── Find which group header the click is on ─────────────────────
 static int FindGroupAtY(int clickY) {
-    int y = g_contentStartY - g_scrollY;
-    for (size_t gi = 0; gi < g_groups.size(); gi++) {
-        if (clickY >= y && clickY < y + kLineH) return (int)gi;
-        y += kLineH;
-        bool collapsed = g_collapsed.count(GroupCollapseKey(g_groups[gi])) > 0;
-        if (!collapsed) y += g_groups[gi].count * kLineH;
-        if (gi + 1 < g_groups.size()) y += kGroupGap;
-    }
-    return -1;
+    int hit = -1;
+    WalkGroups(g_contentStartY - g_scrollY, [&](int gi, int y) {
+        if (clickY < y || clickY >= y + kLineH) return true;
+        hit = gi;
+        return false;
+    });
+    return hit;
 }
 
 // ── Button strip window proc ────────────────────────────────────
@@ -6861,6 +7086,54 @@ static void MovePanelModifier(int index, int direction, Modifier* expectedModifi
 }
 
 // ── Window proc ─────────────────────────────────────────────────
+// A click on a switch flips it and a click on a choice opens its list. False for every other
+// row: those take a type-in.
+static bool ActivateRow(int idx) {
+    if (idx < 0 || idx >= (int)g_edits.size() || g_visEditMode) return false;
+    const EditField ef = g_edits[idx];  // a copy: setting the value gathers the rows again
+    if (!ef.pb || ef.retune) return false;
+    Interface* ip = GetCOREInterface();
+    const TimeValue t = ip ? ip->GetTime() : 0;
+
+    ParsedParamValue value;
+    if (ef.kind == kFsRowToggle) {
+        value.integer = ef.pb->GetInt(ef.id, t) ? 0 : 1;
+    } else if (ef.kind == kFsRowChoice && !ef.choiceLabels.empty() &&
+               ef.choiceLabels.size() == ef.choiceValues.size()) {
+        HMENU menu = CreatePopupMenu();
+        if (!menu) return true;
+        const int current = ef.pb->GetInt(ef.id, t);
+        for (size_t i = 0; i < ef.choiceLabels.size(); ++i)
+            AppendMenu(menu, MF_STRING | (ef.choiceValues[i] == current ? MF_CHECKED : 0),
+                (UINT_PTR)(i + 1), ef.choiceLabels[i].c_str());
+        RECT wr; GetWindowRect(g_panel, &wr);
+        const int menuX = wr.right - kPad - kEditW;
+        const int menuY = wr.top + ef.logY - g_scrollY + kLineH;
+        g_scaleMenuOpen = true;  // the panel stays up while one of its menus is open
+        const int picked = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_NONOTIFY | TPM_LEFTALIGN,
+            menuX, menuY, 0, g_panel, nullptr);
+        g_scaleMenuOpen = false;
+        DestroyMenu(menu);
+        if (picked <= 0 || picked > (int)ef.choiceValues.size()) return true;
+        value.integer = ef.choiceValues[picked - 1];
+    } else {
+        return false;
+    }
+
+    const bool ownHold = !theHold.Holding();
+    if (ownHold) theHold.Begin();
+    const bool changed = SetSelectedPB2Value(ef, t, value);
+    if (ownHold) {
+        if (changed) theHold.Accept(_T("Set Parameter"));
+        else theHold.Cancel();
+    }
+    NotifyParamChanged();
+    // What a switch enables shows as rows turning on or off.
+    GatherParams(); BuildLayout();
+    RefreshFavoritesStrip();
+    return true;
+}
+
 static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     if (g_panelStackEditing && msg != WM_PP_REFRESH &&
         msg != WM_FS_RETUNE_SETTLE && msg != WM_FS_WHEEL_STEP)
@@ -7115,19 +7388,17 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             // Normal collapse toggle — only if click is on the title text
             {
-                const auto& title = g_groups[gIdx].title;
-                const auto& collapseKey = GroupCollapseKey(g_groups[gIdx]);
-                bool collapsed2 = g_collapsed.count(collapseKey) > 0;
-                std::wstring hdr = (collapsed2 ? L"\x25B8 " : L"\x25BE ") + title;
-                if (g_groups[gIdx].mod && !g_groups[gIdx].mod->IsEnabled()) hdr += L"  [OFF]";
+                const GroupHeader toggled = g_groups[gIdx];
+                bool collapsed2 = IsGroupCollapsed(toggled);
+                std::wstring hdr = (collapsed2 ? L"\x25B8 " : L"\x25BE ") + toggled.title;
+                if (toggled.mod && !toggled.mod->IsEnabled()) hdr += L"  [OFF]";
                 HDC hdc2 = GetDC(hwnd);
-                HFONT oldF2 = (HFONT)SelectObject(hdc2, g_fontBold);
+                HFONT oldF2 = (HFONT)SelectObject(hdc2, toggled.sub ? g_font : g_fontBold);
                 SIZE sz; GetTextExtentPoint32(hdc2, hdr.c_str(), (int)hdr.length(), &sz);
                 SelectObject(hdc2, oldF2);
                 ReleaseDC(hwnd, hdc2);
-                if (pt.x <= kPad + sz.cx + UiPx(4)) {
-                    if (collapsed2) g_collapsed.erase(collapseKey);
-                    else g_collapsed.insert(collapseKey);
+                if (pt.x <= kPad + GroupIndent(toggled) + sz.cx + UiPx(4)) {
+                    ToggleGroupCollapsed(toggled);
                     SaveSettings();
                     BuildLayout();
                 }
@@ -7201,7 +7472,7 @@ static LRESULT CALLBACK PanelProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             } else {
                 // No drag — treat as click, spawn edit box
                 if (g_lmbDragOwnHold && theHold.Holding()) theHold.Cancel();
-                if (!moved && idx >= 0 && idx < (int)g_edits.size())
+                if (!moved && idx >= 0 && idx < (int)g_edits.size() && !ActivateRow(idx))
                     SpawnEditAt(idx);
             }
             g_lmbDragOwnHold = false;
@@ -7548,7 +7819,8 @@ static void OpenPanel() {
     static std::set<std::wstring> g_autoCollapseSeen;
     for (auto& gh : g_groups) {
         const auto& collapseKey = GroupCollapseKey(gh);
-        if (!gh.retune && gh.count >= 10 && !g_autoCollapseSeen.count(collapseKey)) {
+        // A rollout starts open or closed as the panel core says.
+        if (!gh.retune && !gh.sub && gh.count >= 10 && !g_autoCollapseSeen.count(collapseKey)) {
             g_autoCollapseSeen.insert(collapseKey);
             g_collapsed.insert(collapseKey);
         }
@@ -7848,11 +8120,44 @@ static ActionTable* MakeActionTable() {
     return table;
 }
 
+// ── The panel core's host services (shell/core_host.h) ──────────
+static void CoreLog(const wchar_t* text, bool listener) {
+    Interface* ip = GetCOREInterface();
+    if (!ip || !text) return;
+    if (LogSys* log = ip->Log())
+        log->LogEntry(SYSLOG_INFO, NO_DIALOG, _T("FlowState"), _T("%s\n"), text);
+    if (listener) {
+        // What a developer reloading the core wants to see at once.
+        ip->DisplayTempPrompt(text, 4000);
+        mprintf(_T("%s\n"), text);
+    }
+}
+
+// The core's answers changed (it was reloaded, or says so): gather the open panel again through
+// the panel's own refresh, which first ends a type-in or a drag that points into the old rows.
+static void CorePanelChanged() {
+    QueuePanelRefresh(PANEL_REFRESH_STRUCTURE);
+}
+
 // ── GUP ─────────────────────────────────────────────────────────
 class PowerParamsGUP : public GUP {
 public:
     DWORD Start() override {
         LoadSettings();
+
+        // The panel core. Without one the panel lists and draws parameters itself.
+        {
+            fsshell::HostHooks hooks;
+            hooks.log = &CoreLog;
+            hooks.panelChanged = &CorePanelChanged;
+            std::string coreError;
+            if (!fsshell::CoreStart(hooks, coreError)) {
+                const int length = MultiByteToWideChar(CP_UTF8, 0, coreError.c_str(), -1, nullptr, 0);
+                std::wstring reason(length > 0 ? length - 1 : 0, L'\0');
+                if (length > 1) MultiByteToWideChar(CP_UTF8, 0, coreError.c_str(), -1, &reason[0], length);
+                CoreLog((L"flowstate: no panel core, using the built-in panel: " + reason).c_str(), false);
+            }
+        }
 
         {
             PanelDpiScope dpiScope;
@@ -7968,6 +8273,7 @@ public:
         if (g_favWnd)   { DestroyFavEdits(); DestroyWindow(g_favWnd); g_favWnd = nullptr; }
         if (g_toolTip)  { DestroyWindow(g_toolTip); g_toolTip = nullptr; }
         if (g_panel)    { DestroyWindow(g_panel);  g_panel = nullptr; }
+        fsshell::CoreStop();  // after the panel: it draws through the core
         if (g_osdWnd) {
             KillTimer(g_osdWnd, 1);
             DestroyWindow(g_osdWnd);

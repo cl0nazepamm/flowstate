@@ -25,12 +25,23 @@ fn FlowState_InstallStartupLoader = (
     local sourceDir = getFilenamePath selfPath
     ::g_CloneTools_ScriptsDir = sourceDir
 
-    -- Copy to userScripts\CloneTools\ as fallback
+    -- Copy to userScripts\CloneTools\ as fallback (along with UI + logo assets)
     local targetDir = (getDir #userScripts) + "\\CloneTools\\"
     try(makeDir targetDir)catch()
     local targetPath = targetDir + selfFile
     if (toLower selfPath) != (toLower targetPath) do
         try(copyFile selfPath targetPath)catch()
+    local sideFiles = #("flowstate_config_ui.py", "flowstate_logo.svg")
+    for sf in sideFiles do (
+        local sSrc = sourceDir + sf
+        if doesFileExist sSrc do (
+            local sDst = targetDir + sf
+            if (toLower sSrc) != (toLower sDst) do (
+                try(if doesFileExist sDst do deleteFile sDst)catch()
+                try(copyFile sSrc sDst)catch()
+            )
+        )
+    )
 
     -- Copy to userMacros so menu registration works without drag-and-drop
     local userMacrosDir = getDir #userMacros
@@ -39,6 +50,16 @@ fn FlowState_InstallStartupLoader = (
         if (toLower selfPath) != (toLower macroPath) do (
             try(if doesFileExist macroPath do deleteFile macroPath)catch()
             try(copyFile selfPath macroPath)catch()
+        )
+        for sf in sideFiles do (
+            local sSrc = sourceDir + sf
+            if doesFileExist sSrc do (
+                local sMacro = userMacrosDir + "\\" + sf
+                if (toLower sSrc) != (toLower sMacro) do (
+                    try(if doesFileExist sMacro do deleteFile sMacro)catch()
+                    try(copyFile sSrc sMacro)catch()
+                )
+            )
         )
     )
 
@@ -96,6 +117,29 @@ macroscript flowstate_Config
     buttonText:"flowstate Config"
     tooltip:"flowstate Configuration"
 (
+    -- Prefer the CLONE.SOFTWARE PySide6 config panel; fall back to legacy WinForms if PySide6/py file is unavailable.
+    local pyOpened = false
+    try (
+        local searchDirs = #()
+        if ::g_CloneTools_ScriptsDir != undefined and ::g_CloneTools_ScriptsDir != "" do append searchDirs ::g_CloneTools_ScriptsDir
+        append searchDirs ((getDir #userScripts) + "\\CloneTools\\")
+        append searchDirs ((getDir #userMacros) + "\\")
+        for d in searchDirs while not pyOpened do (
+            local pyFile = d + "flowstate_config_ui.py"
+            if doesFileExist pyFile do (
+                local norm = substituteString d "\\" "/"
+                local code = "import sys\n"
+                code += "d = '" + norm + "'\n"
+                code += "if d not in sys.path: sys.path.insert(0, d)\n"
+                code += "import flowstate_config_ui\n"
+                code += "flowstate_config_ui.open_panel()\n"
+                python.Execute code
+                pyOpened = true
+            )
+        )
+    ) catch (pyOpened = false)
+    if pyOpened do return ok
+
     -- Close existing instance
     try(flowstate_ConfigForm.Close())catch()
     try(flowstate_ConfigForm.Dispose())catch()

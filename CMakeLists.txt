@@ -73,6 +73,46 @@ set(FLOWSTATE_CORE_SOURCES
     src/FlowState.def
 )
 
+# The parameter panel's content and row drawing live in a "hot core" behind a C boundary
+# (include/flowstate/abi.h). OFF (releases): the hot core is linked into FlowState.gup, still one
+# binary. ON (development): it is flowstate_core.dll, which FlowState.gup loads from a shadow copy
+# and reloads by itself whenever a rebuild changes it, so the panel can be iterated on while
+# 3ds Max runs:
+#   cmake -B build_hot_2027 -DMAX_VERSION=2027 -DFLOWSTATE_HOT_CORE=ON
+#   cmake --build build_hot_2027 --config Release                           # once; deploy; start Max
+#   cmake --build build_hot_2027 --config Release --target flowstate_core   # the loop
+# Keep it in a build folder of its own, so the release folders stay single-binary.
+# FlowState.gup finds the DLL through the FLOWSTATE_CORE_DLL environment variable, else the first
+# line of flowstate_core.path next to the .gup, else corelowstate_core.dll next to the .gup.
+option(FLOWSTATE_HOT_CORE "Build the panel core as a reloadable flowstate_core.dll" OFF)
+
+set(FLOWSTATE_GEN_DIR "${CMAKE_CURRENT_BINARY_DIR}/generated")
+file(MAKE_DIRECTORY "${FLOWSTATE_GEN_DIR}")
+
+set(FLOWSTATE_SHELL_SOURCES
+    include/flowstate/abi.h
+    src/shell/core_host.cpp
+    src/shell/core_host.h
+)
+
+set(FLOWSTATE_HOTCORE_SOURCES
+    src/core/core.h
+    src/core/core_entry.cpp
+    src/core/dialog_template.cpp
+    src/core/row_paint.cpp
+    src/core/schema.cpp
+)
+
+# The hot core's build stamp changes whenever one of its sources does.
+add_custom_command(
+    OUTPUT "${FLOWSTATE_GEN_DIR}/flowstate_core_stamp.h"
+    COMMAND "${CMAKE_COMMAND}" "-DOUT=${FLOWSTATE_GEN_DIR}/flowstate_core_stamp.h"
+            -P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/write_stamp.cmake"
+    DEPENDS ${FLOWSTATE_HOTCORE_SOURCES} include/flowstate/abi.h
+    COMMENT "Stamping the flowstate core build"
+    VERBATIM)
+list(APPEND FLOWSTATE_HOTCORE_SOURCES "${FLOWSTATE_GEN_DIR}/flowstate_core_stamp.h")
+
 set(FLOWSTATE_UI_SOURCES
     src/powershader.cpp
     src/powershader.h
@@ -99,15 +139,25 @@ set(FLOWSTATE_LOOP_SUBDIVISION_SOURCES
     src/modifiers/loop_subdivision/loop_subdivision_resource.h
 )
 
+if(FLOWSTATE_HOT_CORE)
+    set(FLOWSTATE_GUP_HOTCORE_SOURCES src/shell/core_loader.cpp src/shell/core_loader.h)
+else()
+    set(FLOWSTATE_GUP_HOTCORE_SOURCES ${FLOWSTATE_HOTCORE_SOURCES})
+endif()
+
 add_library(FlowState SHARED
     ${FLOWSTATE_CORE_SOURCES}
     ${FLOWSTATE_UI_SOURCES}
     ${FLOWSTATE_MODELING_SOURCES}
     ${FLOWSTATE_NORMALIZE_POLY_SOURCES}
     ${FLOWSTATE_LOOP_SUBDIVISION_SOURCES}
+    ${FLOWSTATE_SHELL_SOURCES}
+    ${FLOWSTATE_GUP_HOTCORE_SOURCES}
 )
 
 source_group("Core" FILES ${FLOWSTATE_CORE_SOURCES})
+source_group("Shell" FILES ${FLOWSTATE_SHELL_SOURCES} src/shell/core_loader.cpp src/shell/core_loader.h)
+source_group("Hot Core" FILES ${FLOWSTATE_HOTCORE_SOURCES})
 source_group("UI" FILES ${FLOWSTATE_UI_SOURCES})
 source_group("Modeling" FILES ${FLOWSTATE_MODELING_SOURCES})
 source_group("Modifiers\\Normalize Poly" FILES ${FLOWSTATE_NORMALIZE_POLY_SOURCES})
@@ -117,9 +167,13 @@ configure_max_plugin(FlowState FlowState gup)
 target_include_directories(FlowState PRIVATE
     "${CMAKE_CURRENT_SOURCE_DIR}/include"
     "${CMAKE_CURRENT_SOURCE_DIR}/src"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/shell"
+    "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/normalize_edges"
     "${CMAKE_CURRENT_SOURCE_DIR}/src/modifiers/loop_subdivision"
+    "${FLOWSTATE_GEN_DIR}"
 )
+target_compile_definitions(FlowState PRIVATE $<$<BOOL:${FLOWSTATE_HOT_CORE}>:FLOWSTATE_HOT_CORE=1>)
 target_link_libraries(FlowState PRIVATE
     core.lib
     maxutil.lib
@@ -139,11 +193,43 @@ if(MSVC)
     target_compile_options(FlowState PRIVATE /EHa /O2 /fp:fast /openmp)
 endif()
 
+# The reloadable core. It is not installed: FlowState.gup loads it from where the build leaves it.
+if(FLOWSTATE_HOT_CORE)
+    add_library(flowstate_core SHARED ${FLOWSTATE_HOTCORE_SOURCES})
+    set_target_properties(flowstate_core PROPERTIES
+        OUTPUT_NAME flowstate_core
+        RUNTIME_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/core"
+        LIBRARY_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/core"
+        ARCHIVE_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/core"
+        PDB_OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/core")
+    target_include_directories(flowstate_core PRIVATE
+        "${MAXSDK_PATH}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/include"
+        "${CMAKE_CURRENT_SOURCE_DIR}/src/core"
+        "${FLOWSTATE_GEN_DIR}")
+    target_compile_definitions(flowstate_core PRIVATE
+        NOMINMAX _UNICODE UNICODE WIN32 _WIN32 _USRDLL _CRT_SECURE_NO_WARNINGS FLOWSTATE_CORE_DLL)
+    target_link_directories(flowstate_core PRIVATE "${MAXSDK_LIB_DIR}")
+    target_link_libraries(flowstate_core PRIVATE core.lib maxutil.lib Paramblk2.lib Geom.lib user32.lib gdi32.lib)
+    if(MSVC)
+        target_compile_options(flowstate_core PRIVATE /W3 /MP /EHa /O2)
+        set_property(TARGET flowstate_core PROPERTY MSVC_RUNTIME_LIBRARY
+            "MultiThreaded$<$<CONFIG:Debug>:Debug>DLL")
+    endif()
+    add_dependencies(FlowState flowstate_core)
+endif()
+
 # Keep the two release deliverables together in the selected configuration
 # directory (for example build/Release/).
 add_custom_command(TARGET FlowState POST_BUILD
     COMMAND ${CMAKE_COMMAND} -E copy_if_different
         "${CMAKE_CURRENT_SOURCE_DIR}/macros/flowstate_config.ms"
         "$<TARGET_FILE_DIR:FlowState>/flowstate_config.ms"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/macros/flowstate_config_ui.py"
+        "$<TARGET_FILE_DIR:FlowState>/flowstate_config_ui.py"
+    COMMAND ${CMAKE_COMMAND} -E copy_if_different
+        "${CMAKE_CURRENT_SOURCE_DIR}/macros/flowstate_logo.svg"
+        "$<TARGET_FILE_DIR:FlowState>/flowstate_logo.svg"
     VERBATIM
 )
