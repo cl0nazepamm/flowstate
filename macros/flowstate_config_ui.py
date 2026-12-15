@@ -471,7 +471,7 @@ class FlowStateConfigPanel(QtWidgets.QWidget):
         btn_x.setObjectName("miniClose")
         btn_x.setCursor(QtCore.Qt.PointingHandCursor)
         btn_x.clicked.connect(self.close)
-        ver = QtWidgets.QLabel("v1.5.2")
+        ver = QtWidgets.QLabel("v1.6.0")
         ver.setObjectName("kicker")
         ver.setAlignment(QtCore.Qt.AlignRight | QtCore.Qt.AlignBottom)
         rcol.addWidget(btn_x, 0, QtCore.Qt.AlignRight | QtCore.Qt.AlignTop)

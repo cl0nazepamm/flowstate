@@ -12,6 +12,10 @@ docs/
 *.bat
 !build.bat
 
+# Python bytecode
+__pycache__/
+*.pyc
+
 # Local agent / IDE tooling
 .claude/
 .agents/

@@ -1,5 +1,26 @@
 # Changelog
 
+## 1.6.0 - 2026-12-15
+
+### Added
+
+- Added modifier + mouse wheel tuning over viewports (`Ctrl`, `Shift`, or `Alt` + wheel): adjusts open caddy items via `IBaseGrip`, retunes the most recent Editable Poly operation while it is still the newest undo entry, and steps primitive segments during creation.
+- Added a new PySide6/PySide2 configuration panel (`flowstate_config_ui.py` + `flowstate_logo.svg`) launched by `flowstate_config.ms`, with automatic fallback to the legacy WinForms UI when unavailable.
+- Added rollout-aware parameter sections, toggle switches, choice/radio rows, and disabled-state rendering to the Floating Modifier Stack panel, driven by 3ds Max parameter block descriptors and dialog templates.
+
+### Changed
+
+- Restored Editable Poly operation takeover in the Floating Modifier Stack on top of the retune mechanism, working with Enable Caddy Controls either on or off and preserving dragged operation values across undo/reapply.
+- Displayed angle, percentage, and color-channel parameters in human-readable units (degrees, percent, 0–255) matching 3ds Max spinners.
+
+### Fixed
+
+- Fixed a crash on 3ds Max exit (`0xc0000374` heap corruption in `ActionManager::CleanUp`) caused by allocating the plugin's `ActionTable` as a function-local static instead of on the heap.
+
+### Compatibility
+
+- Verified Release builds against the 3ds Max 2024, 2025, 2026, and 2027 SDKs.
+
 ## 1.5.2 - 2026-10-28
 
 ### Fixed

@@ -2,15 +2,15 @@
 
 <img src="images/flowstate_logo.png" alt="flowstate" width="360">
 
-flowstate 1.5.2 is a collection of 3ds Max tools for faster parameter editing, shader creation, modifier access, modeling, and mouse-driven viewport workflows.
+flowstate 1.6.0 is a collection of 3ds Max tools for faster parameter editing, shader creation, modifier access, modeling, and mouse-driven viewport workflows.
 
 ## Install
 
 1. Copy the matching `FlowState.gup` build to `3ds Max <version>\plugins`.
-2. Drag `flowstate_config.ms` to viewport.
+2. Drag `flowstate_config.ms` to viewport (keep `flowstate_config_ui.py` and `flowstate_logo.svg` in the same folder so they install automatically).
 3. Restart 3ds Max.
 
-Release packages require both `FlowState.gup` and `flowstate_config.ms`.
+Release packages require `FlowState.gup`, `flowstate_config.ms`, `flowstate_config_ui.py`, and `flowstate_logo.svg`.
 
 ## Quick Start
 
