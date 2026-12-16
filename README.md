@@ -59,6 +59,7 @@ Release packages require `FlowState.gup`, `flowstate_config.ms`, `flowstate_conf
 - Alt+Shift+M5 swaps vertical and horizontal parameters
 - Change any combo in Config
 - Turn off Mouse Slider Macros in Config to release both side buttons
+- While Light Salvo Mode is on (its viewport HUD), editing a light or not, flowstate's input controls stand down: side buttons (Light Salvo steps through lights with Mouse4 / Mouse5), modifier + wheel tuning, and Tab
 
 ### Smooth Bridge
 

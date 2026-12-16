@@ -2647,12 +2647,29 @@ static bool  s_opacityChanged = false;
 static bool  s_opacityOwnHold = false;
 static bool  s_uvOwnHold = false;
 
+// Another CloneTools tool that owns the viewport's input while it runs (Light Salvo, while it
+// edits a light) says so with a property on 3ds Max's main window. flowstate's input controls
+// stand down meanwhile: the side buttons in every combo, modifier + wheel tuning, and Tab. A drag
+// of ours already running is not cut off: its release still ends it.
+static const wchar_t kToolActiveProp[] = L"CloneTools.ToolActive";
+static bool OtherToolActive() {
+    Interface* ip = GetCOREInterface();
+    HWND maxWnd = ip ? ip->GetMAXHWnd() : nullptr;
+    return maxWnd && GetPropW(maxWnd, kToolActiveProp) != nullptr;
+}
+
 static LRESULT CALLBACK MouseHookProc(int nCode, WPARAM wp, LPARAM lp) {
     if (nCode < 0 || g_panelStackEditing) return CallNextHookEx(g_mouseHook, nCode, wp, lp);
 
     // Master opt-out: never consume or act on Mouse4 or Mouse5.
     // The mouse hook remains installed for panel outside-click handling.
     if (!g_enableSideKeys && (wp == WM_XBUTTONDOWN || wp == WM_XBUTTONUP))
+        return CallNextHookEx(g_mouseHook, nCode, wp, lp);
+
+    // Another tool owns the input (OtherToolActive): side buttons and the wheel pass on untouched,
+    // unless a drag of ours is running.
+    if ((wp == WM_XBUTTONDOWN || wp == WM_XBUTTONUP || wp == WM_XBUTTONDBLCLK || wp == WM_MOUSEWHEEL) &&
+        !s_xb1Dragging && s_dragMode == DRAG_NONE && g_screenGrabState == SCREEN_GRAB_NONE && OtherToolActive())
         return CallNextHookEx(g_mouseHook, nCode, wp, lp);
 
     MOUSEHOOKSTRUCT* ms = (MOUSEHOOKSTRUCT*)lp;
@@ -3275,7 +3292,7 @@ static LRESULT CALLBACK KbHookProc(int nCode, WPARAM wp, LPARAM lp) {
         // The palette answers Tab too, so the same key that opened it also
         // closes it once it has focus — nothing else in Max can see the key
         // while the palette is up.
-        if (!(lp & (1u << 30)) &&
+        if (!(lp & (1u << 30)) && !OtherToolActive() &&
             (IsMaterialEditorFocused() || PowerShader::OwnsFocus())) {
             PostMessage(g_panel, WM_PP_SHADER, 0, 0);
             return 1; // eat the Tab
