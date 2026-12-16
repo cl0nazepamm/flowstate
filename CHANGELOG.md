@@ -1,5 +1,15 @@
 # Changelog
 
+## 1.6.1 - 2026-12-17
+
+### Changed
+
+- flowstate's input controls now stand down while another CloneTools tool owns the viewport input: while Light Salvo Mode is on, the mouse side buttons, modifier + mouse wheel tuning, and `Tab` pass through to it (Light Salvo steps through lights with Mouse4 / Mouse5). The tool signals this with the `CloneTools.ToolActive` property on the 3ds Max main window; a flowstate drag already in progress still ends on release.
+
+### Compatibility
+
+- Verified Release builds against the 3ds Max 2024, 2025, 2026, and 2027 SDKs.
+
 ## 1.6.0 - 2026-12-15
 
 ### Added
